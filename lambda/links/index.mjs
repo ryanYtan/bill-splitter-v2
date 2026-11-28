@@ -1,8 +1,11 @@
 // Short share links for Bill Splitter: stores a share token (the same compressed text a `?share=` link
 // carries) under a short id for 30 days. Runs as a Lambda function URL behind the CloudFront behaviour
-// `/tools/bill-splitter/api/*`; deployed by hand (see CLAUDE.md). The AWS SDK comes with the Node.js runtime.
+// `/tools/bill-splitter/api/*`; bundled with `yarn build` and deployed by hand (see CLAUDE.md). It also reads
+// receipt photos (receipt.mjs) and answers link-preview bots (preview.mjs).
 import { createHash } from 'node:crypto'
 import { DynamoDBClient, GetItemCommand, PutItemCommand } from '@aws-sdk/client-dynamodb'
+import { linkPreview, PREVIEW_PATH } from './preview.mjs'
+import { readReceipt } from './receipt.mjs'
 
 const TABLE_NAME = process.env.TABLE_NAME
 const TTL_SECONDS = 30 * 24 * 60 * 60
@@ -54,13 +57,16 @@ const createLink = async event => {
   return respond(200, { id })
 }
 
-const readLink = async id => {
+/** The token a short link points to, or undefined if there is none. */
+const readToken = async id => {
   const { Item } = await db.send(new GetItemCommand({ TableName: TABLE_NAME, Key: { id: { S: id } } }))
   // DynamoDB removes expired rows some time after they expire, so check the timestamp as well
-  if (!Item || Number(Item.expiresAt.N) <= nowSeconds()) {
-    return respond(404, { error: 'Link not found or expired' })
-  }
-  return respond(200, { token: Item.token.S })
+  return Item && Number(Item.expiresAt.N) > nowSeconds() ? Item.token.S : undefined
+}
+
+const readLink = async id => {
+  const token = await readToken(id)
+  return token ? respond(200, { token }) : respond(404, { error: 'Link not found or expired' })
 }
 
 export const handler = async event => {
@@ -70,9 +76,16 @@ export const handler = async event => {
     if (method === 'POST' && path.endsWith('/api/links')) {
       return await createLink(event)
     }
+    if (method === 'POST' && path.endsWith('/api/receipt')) {
+      return await readReceipt(event)
+    }
     const match = method === 'GET' ? LINK_PATH.exec(path) : null
     if (match) {
       return await readLink(match[1])
+    }
+    const preview = method === 'GET' || method === 'HEAD' ? PREVIEW_PATH.exec(path) : null
+    if (preview) {
+      return await linkPreview(preview[1], preview[2], readToken)
     }
     return respond(404, { error: 'Not found' })
   } catch (e) {

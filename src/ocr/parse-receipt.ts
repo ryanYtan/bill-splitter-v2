@@ -1,11 +1,11 @@
 import BigNumber from 'bignumber.js'
-import { MAX_ENTRY_QUANTITY } from '../bill/limits'
 import type { NewItem } from '../bill/types'
+import { lineItem, mergeItem } from './line-item'
 
 export type ParsedItem = NewItem
 
 // Lines that are part of a receipt but are not purchasable items.
-const NON_ITEM = /\b(sub\s*-?\s*total|total|gst|tax|svc|service|charge|change|cash|visa|master(card)?|nets|amex|amount|rounding|balance|tender|receipt|invoice|table|date|time|thank|server|cashier|qty|payment|discount)\b/i
+const NON_ITEM = /\b(sub\s*-?\s*total|total|gst|tax|svc|service|charge|change|cash|visa|master(card)?|nets|amex|amount|rounding|balance|tender|receipt|invoice|table|date|time|thank|server|cashier|qty|payment|discount|disc|promo|voucher)\b/i
 
 // Last money-looking token on the line, e.g. "9.80", "$1,234.50", "S$ 4,90".
 const PRICE = /(?:S?\$\s*)?(\d{1,3}(?:,\d{3})+|\d{1,6})[.,](\d{2})\s*(?:SGD)?\s*[A-Za-z]?\s*$/
@@ -48,30 +48,7 @@ export const parseReceiptText = (text: string): ParsedItem[] => {
     const name = cleanName(rest)
     if (name.length < 2 || !/\p{L}/u.test(name)) continue
 
-    // Receipt prices are line totals. Only split into per-unit when it divides exactly to cents,
-    // otherwise keep quantity 1 at the line total so the bill total stays correct.
-    let pricePerUnit = lineTotal
-    if (quantity > 1 && quantity <= MAX_ENTRY_QUANTITY) {
-      const each = lineTotal.dividedBy(quantity)
-      if (each.decimalPlaces()! <= 2 && each.isGreaterThan(0)) {
-        pricePerUnit = each
-      } else {
-        quantity = 1
-      }
-    } else {
-      quantity = 1
-    }
-
-    const key = `${name.toLowerCase()}|${pricePerUnit.toFixed(2)}`
-    const existing = merged.get(key)
-    if (existing) {
-      const total = existing.quantity.plus(quantity)
-      if (total.isLessThanOrEqualTo(MAX_ENTRY_QUANTITY)) {
-        existing.quantity = total
-        continue
-      }
-    }
-    merged.set(existing ? `${key}|${merged.size}` : key, { name, pricePerUnit, quantity: new BigNumber(quantity) })
+    mergeItem(merged, lineItem(name, lineTotal, quantity))
   }
 
   return [...merged.values()]

@@ -23,7 +23,7 @@ const Items = ({ data, methods, readOnly }: { data: BillData; methods: BillMetho
   )
 
   return (
-    <Section title='Items' action={actions}>
+    <Section title='Items' action={actions} description={readOnly ? undefined : 'Scan receipt sends the photo to Claude, an AI model, on Amazon Bedrock to read the items. The photo is not kept.'}>
       <Panel flush>
         {data.items.length === 0 ? (
           <Empty>{readOnly ? 'This bill has no items.' : 'No items yet. Add them one at a time, or scan the receipt.'}</Empty>

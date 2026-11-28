@@ -12,6 +12,10 @@ describe('parseReceiptText', () => {
     ])
   })
 
+  it('skips discount and promotion lines', () => {
+    expect(parse('Tiger Beer 45.00\nMEMBER DISC 10% (BEER) -4.50\nPromo -2.00\nVoucher 5.00')).toEqual([['Tiger Beer', '45.00', 1]])
+  })
+
   it('treats the price as a line total and splits it per unit', () => {
     expect(parse('2 Chicken Rice 9.00')).toEqual([['Chicken Rice', '4.50', 2]])
     expect(parse('Teh Tarik 3x 4.50')).toEqual([['Teh Tarik', '1.50', 3]])
