@@ -1,4 +1,4 @@
-// Reads the line items off a receipt photo with Claude on Amazon Bedrock. The app shrinks the photo before sending it
+// Reads the items, discount and charges off a receipt photo with Claude on Amazon Bedrock. The app shrinks the photo before sending it
 // and treats what comes back as untrusted input (it validates every item as it would a typed one).
 import { AnthropicBedrock, AnthropicBedrockMantle } from '@anthropic-ai/bedrock-sdk'
 import { DynamoDBClient, UpdateItemCommand } from '@aws-sdk/client-dynamodb'
@@ -29,21 +29,31 @@ const clientOptions = { awsRegion: REGION, apiKey: null, maxRetries: 1, timeout:
 const claude = API === 'mantle' ? new AnthropicBedrockMantle(clientOptions) : new AnthropicBedrock(clientOptions)
 const db = new DynamoDBClient({})
 
-const SYSTEM_PROMPT = `You read photos of receipts, mostly from restaurants and shops in Singapore, and list what was bought so that the bill can be split between the people who shared it.
+const SYSTEM_PROMPT = `You read photos of receipts, mostly from restaurants and shops in Singapore, so that the bill can be split between the people who shared it. Receipts are laid out in many ways and can be confusing, so before answering, work out how the amounts on the receipt add up to its total.
 
-- Give one entry per item line as printed. name: the item's name as printed, tidied into normal capitalisation (expand an abbreviation only when you are sure what it means). quantity: the count printed for that line, 1 if there is none. lineTotal: the amount printed for the whole line, as a plain number such as "12.80", without a currency symbol.
-- An add-on or modifier with its own price is an entry of its own. Leave out modifiers with no price.
-- Leave out lines that are not things bought: subtotal, service charge, GST or other tax, total, rounding, payment, change, and table, staff, date or order details.
-- discount: the sum of any discounts or promotions on the receipt, for the whole bill or for single items, as a positive number such as "5.00", or "0" if there are none. Do not take discounts off the item lines.
-- If the image is not a receipt, or no item lines can be read, return no items.
+First, in working, write out your reading of the receipt, briefly:
+1. Every line with an amount, top to bottom, with the amount exactly as printed. Amounts usually sit in a column on the right and the photo may be tilted, so match each amount to the line it is level with. Lines under an item (an add-on, a size, a request such as "less sweet") belong to that item's order: one with an amount of its own is an item of its own, and one without an amount costs nothing. When an amount could belong to either of two neighbouring lines, give it to the one that is an item in its own right (it starts with a quantity, or is not indented) rather than to a note under another item: an item with no amount is much less likely than a note with none.
+2. Which lines are things bought, and which are subtotal, discounts, service charge, tax, rounding, total, payment and change.
+3. The sum: add up the things bought, take off the discounts, add the service charge and tax if they are added on top, add any rounding, and compare with the printed total (and subtotal, if there is one). Receipts differ here. There may be no subtotal, with service charge and GST printed below the items and already counted in the total. Or the prices may already include GST (and sometimes service charge), with a line such as "GST 9%" or "incl. GST" that only says how much of the total it is and is not added again. Let the sum tell you which it is.
+4. If the sum does not come to the total within a few cents, look again for a misread digit, a missed or doubled line, a quantity mistaken for part of an amount, or an amount matched to the wrong line, and correct your reading. If it still does not add up, say so and give your best reading.
 
-Answer with only a JSON object of the form {"items": [{"name": "...", "quantity": 1, "lineTotal": "0.00"}], "discount": "0"}.`
+Then fill in the rest:
+- items: one entry per thing bought. name: as printed, tidied into normal capitalisation (expand an abbreviation only when you are sure what it means). quantity: the count printed for that line, 1 if there is none. lineTotal: what the whole line costs, quantity included, as a plain number such as "12.80" without a currency symbol. If only a unit price is printed, multiply it by the quantity; your sum shows which it is.
+- discount: the sum of any discounts or promotions, for the whole bill or for single items, as a positive number such as "5.00", or "0" if there are none. Do not take discounts off the item lines.
+- serviceCharge: the service charge rate printed on the receipt, as a percentage such as 10 (worked out from its amount if no rate is printed), whether it is added on top or already in the prices; 0 if the receipt has none.
+- gst: the same for GST or any other sales tax, such as 9.
+- total: the total to pay as printed, such as "124.90", or "0" if none can be read.
+- If the image is not a receipt, or no item lines can be read, return no items, "0" for discount and total, and 0 for the rates.
 
+Answer with only a JSON object of the form {"working": "...", "items": [{"name": "...", "quantity": 1, "lineTotal": "0.00"}], "discount": "0", "serviceCharge": 0, "gst": 0, "total": "0"}.`
+
+// working comes first so that the sum is worked out before the answer; it is thrown away
 const SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['items', 'discount'],
+  required: ['working', 'items', 'discount', 'serviceCharge', 'gst', 'total'],
   properties: {
+    working: { type: 'string' },
     items: {
       type: 'array',
       items: {
@@ -58,6 +68,9 @@ const SCHEMA = {
       },
     },
     discount: { type: 'string' },
+    serviceCharge: { type: 'number' },
+    gst: { type: 'number' },
+    total: { type: 'string' },
   },
 }
 
@@ -96,8 +109,40 @@ const takeDailyScan = async () => {
   }
 }
 
-/** Keeps the well-formed items from Claude's answer, within the share format's limits. */
-const cleanResult = result => {
+/** A charge's rate as a percentage with at most 2 decimals, or 0 when it isn't one. */
+const rate = value => (typeof value === 'number' && value > 0 && value <= 100 ? Math.round(value * 100) / 100 : 0)
+const cents = amount => Math.round(Number(amount) * 100)
+// Rounded up to the cent, as the app does (src/bill/calc.ts); the small step keeps float error from rounding up a whole cent
+const chargeCents = (base, percentage) => Math.ceil((base * percentage) / 100 - 1e-6)
+// A receipt may round its total to 5 cents, and may round its charges differently from the app
+const TOTAL_SLACK = 6
+
+/**
+ * Which of the receipt's charges are added on top of the item prices, rather than already in them: the combination that,
+ * worked out as the app does, comes to the printed total. Undefined when none does.
+ */
+const chargesOnTop = (items, discount, rates, total) => {
+  const subtotal = items.reduce((sum, item) => sum + cents(item.lineTotal), 0)
+  const base = subtotal - Math.min(cents(discount), subtotal)
+  let best
+  for (const serviceCharge of new Set([0, rates.serviceCharge])) {
+    for (const gst of new Set([0, rates.gst])) {
+      const service = chargeCents(base, serviceCharge)
+      const off = Math.abs(base + service + chargeCents(base + service, gst) - cents(total))
+      if (off <= TOTAL_SLACK && (!best || off < best.off)) {
+        best = { serviceCharge, gst, off }
+      }
+    }
+  }
+  return best && { serviceCharge: best.serviceCharge, gst: best.gst }
+}
+
+/**
+ * Keeps the well-formed items from Claude's answer, within the share format's limits, and works out the charges from
+ * the printed total. serviceCharge and gst (0 for none) are left out when the items don't come to that total; addsUp
+ * says whether they do.
+ */
+export const cleanResult = result => {
   const items = (Array.isArray(result?.items) ? result.items : [])
     .map(item => ({
       name: typeof item?.name === 'string' ? item.name.replace(/\s+/g, ' ').trim().slice(0, MAX_NAME_LENGTH) : '',
@@ -106,8 +151,57 @@ const cleanResult = result => {
     }))
     .filter(item => item.name && AMOUNT.test(item.lineTotal) && Number(item.lineTotal) > 0)
     .slice(0, MAX_ITEMS)
-  const discount = typeof result?.discount === 'string' && AMOUNT.test(result.discount.trim()) ? result.discount.trim() : '0'
-  return { items, discount }
+  const amount = value => (typeof value === 'string' && AMOUNT.test(value.trim()) ? value.trim() : '0')
+  const discount = amount(result?.discount)
+  const total = amount(result?.total)
+  if (items.length === 0 || Number(total) === 0) {
+    return { items, discount, addsUp: false }
+  }
+  const charges = chargesOnTop(items, discount, { serviceCharge: rate(result?.serviceCharge), gst: rate(result?.gst) }, total)
+  return { items, discount, total, ...charges, addsUp: Boolean(charges) }
+}
+
+// A second look, when the first reading doesn't come to the printed total, must end inside CloudFront's 30 s origin
+// timeout, and is only worth starting with a reasonable time left
+const SECOND_LOOK_DEADLINE_MS = 25_000
+const SECOND_LOOK_MIN_MS = 10_000
+
+/** One call to Claude, logged without any image or item text: just what it cost and how long it took. */
+const ask = async (messages, attempt, options) => {
+  const started = Date.now()
+  const message = await claude.messages.create(
+    {
+      model: MODEL,
+      max_tokens: 8000,
+      system: SYSTEM_PROMPT,
+      ...(EFFORT || JSON_SCHEMA ? { output_config: { ...(EFFORT && { effort: EFFORT }), ...(JSON_SCHEMA && { format: { type: 'json_schema', schema: SCHEMA } }) } } : {}),
+      messages,
+    },
+    options
+  )
+  console.log(JSON.stringify({ receipt: { model: MODEL, attempt, ms: Date.now() - started, stop: message.stop_reason, usage: message.usage } }))
+  return message
+}
+
+/** Claude's answer as an object, or undefined when it was cut short or is not JSON. */
+const answerOf = message => {
+  if (message.stop_reason !== 'end_turn') {
+    return undefined
+  }
+  const text = message.content.find(block => block.type === 'text')?.text
+  try {
+    // Without structured outputs the JSON may come wrapped in a code fence
+    return JSON.parse((text ?? '').replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, ''))
+  } catch {
+    return undefined
+  }
+}
+
+/** Tells Claude its reading doesn't come to the printed total, with the numbers, so it can look again. */
+const mismatchNote = result => {
+  const sum = (result.items.reduce((total, item) => total + cents(item.lineTotal), 0) / 100).toFixed(2)
+  const discount = Number(result.discount) > 0 ? `, less a discount of ${result.discount}` : ''
+  return `Your items come to ${sum}${discount}. With the service charge and tax you read, whether added on top or already in the prices, that does not come to the printed total of ${result.total}. Look at the receipt again line by line for a missed or doubled line, a misread digit, a quantity read as part of an amount, or an amount matched to the wrong line, and answer again.`
 }
 
 export const readReceipt = async event => {
@@ -124,34 +218,35 @@ export const readReceipt = async event => {
   }
 
   const started = Date.now()
-  const message = await claude.messages.create({
-    model: MODEL,
-    max_tokens: 8000,
-    system: SYSTEM_PROMPT,
-    ...(EFFORT || JSON_SCHEMA ? { output_config: { ...(EFFORT && { effort: EFFORT }), ...(JSON_SCHEMA && { format: { type: 'json_schema', schema: SCHEMA } }) } } : {}),
-    messages: [
-      {
-        role: 'user',
-        content: [
-          { type: 'image', source: { type: 'base64', media_type: mediaType, data: bytes.toString('base64') } },
-          { type: 'text', text: 'List the items on this receipt.' },
-        ],
-      },
-    ],
-  })
-  // No image or item text in the logs: just what it cost and how long it took
-  console.log(JSON.stringify({ receipt: { model: MODEL, ms: Date.now() - started, stop: message.stop_reason, usage: message.usage, imageBytes: bytes.length } }))
+  const request = [
+    {
+      role: 'user',
+      content: [
+        { type: 'image', source: { type: 'base64', media_type: mediaType, data: bytes.toString('base64') } },
+        { type: 'text', text: 'List the items on this receipt.' },
+      ],
+    },
+  ]
+  const first = await ask(request, 1)
+  const answer = answerOf(first)
+  if (answer === undefined) {
+    return respond(502, { error: 'Could not read the receipt' })
+  }
+  let result = cleanResult(answer)
 
-  if (message.stop_reason !== 'end_turn') {
-    return respond(502, { error: 'Could not read the receipt' })
+  // When the items don't come to the printed total, one more look with the numbers; kept only if that one adds up
+  const timeLeft = SECOND_LOOK_DEADLINE_MS - (Date.now() - started)
+  if (!result.addsUp && result.total && timeLeft >= SECOND_LOOK_MIN_MS) {
+    try {
+      const second = await ask([...request, { role: 'assistant', content: first.content }, { role: 'user', content: mismatchNote(result) }], 2, { timeout: timeLeft, maxRetries: 0 })
+      const secondAnswer = answerOf(second)
+      const retried = secondAnswer === undefined ? undefined : cleanResult(secondAnswer)
+      if (retried?.addsUp) {
+        result = retried
+      }
+    } catch (e) {
+      console.log(JSON.stringify({ receipt: { attempt: 2, failed: e?.name } }))
+    }
   }
-  const text = message.content.find(block => block.type === 'text')?.text
-  let parsed
-  try {
-    // Without structured outputs the JSON may come wrapped in a code fence
-    parsed = JSON.parse((text ?? '').replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, ''))
-  } catch {
-    return respond(502, { error: 'Could not read the receipt' })
-  }
-  return respond(200, cleanResult(parsed))
+  return respond(200, result)
 }

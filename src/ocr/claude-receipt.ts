@@ -8,7 +8,17 @@ const RECEIPT_URL = `${import.meta.env.BASE_URL}api/receipt`
 const MAX_EDGE = 1568
 const AMOUNT = /^\d{1,9}(\.\d{1,2})?$/
 
-export type ClaudeReceipt = { items: NewItem[]; discount: BigNumber }
+/** A receipt's charges on top of its item prices, as percentages; zero means it has none (or its prices include it). */
+export type ReceiptCharges = { serviceTax: BigNumber; gstTax: BigNumber }
+
+export type ClaudeReceipt = {
+  items: NewItem[]
+  discount: BigNumber
+  // Worked out from the printed total, so only there when the items come to it
+  charges?: ReceiptCharges
+  // The printed total, when the items don't come to it (a misread or a missed line)
+  mismatchedTotal?: BigNumber
+}
 
 /** Why Claude couldn't read the receipt. `fallback` is whether reading it on the device is worth a try instead. */
 export class ReceiptReadError extends Error {
@@ -33,8 +43,17 @@ export const parseClaudeReceipt = (body: unknown): ClaudeReceipt => {
       mergeItem(merged, lineItem(name, lineTotal, quantity))
     }
   }
-  const discount = typeof record.discount === 'string' && AMOUNT.test(record.discount) ? new BigNumber(record.discount) : new BigNumber(0)
-  return { items: [...merged.values()], discount }
+  const amount = (value: unknown) => (typeof value === 'string' && AMOUNT.test(value) ? new BigNumber(value) : undefined)
+  const rate = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? new BigNumber(value).decimalPlaces(2) : undefined)
+  const serviceTax = rate(record.serviceCharge)
+  const gstTax = rate(record.gst)
+  const total = amount(record.total)
+  return {
+    items: [...merged.values()],
+    discount: amount(record.discount) ?? new BigNumber(0),
+    charges: serviceTax && gstTax ? { serviceTax, gstTax } : undefined,
+    mismatchedTotal: record.addsUp !== true && total?.isGreaterThan(0) ? total : undefined,
+  }
 }
 
 /** A JPEG of the photo, no larger than Claude needs, so the upload is quick on mobile data. */

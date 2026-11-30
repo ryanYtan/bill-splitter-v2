@@ -1,9 +1,9 @@
 import { Alert, Button, LinearProgress, Stack, Typography } from '@mui/material'
 import DocumentScannerOutlinedIcon from '@mui/icons-material/DocumentScannerOutlined'
 import { useRef, useState } from 'react'
-import { BillData, BillMethods, NewItem } from '../hooks/use-bill'
+import { BillData, BillMethods, NewItem, TaxKind, TaxSetting } from '../hooks/use-bill'
 import { parseReceiptText } from '../ocr/parse-receipt'
-import { readReceiptWithClaude, ReceiptReadError } from '../ocr/claude-receipt'
+import { ClaudeReceipt, readReceiptWithClaude, ReceiptCharges, ReceiptReadError } from '../ocr/claude-receipt'
 import { formatMoney } from '../bill/money'
 import BigNumber from 'bignumber.js'
 import { MAX_ITEMS, MAX_TEXT_LENGTH } from '../bill/limits'
@@ -13,7 +13,21 @@ import Toast from './Toast'
 
 type Status = { kind: 'idle' } | { kind: 'scanning'; label: string; progress: number } | { kind: 'error'; message: string }
 
-type Added = { ids: string[]; discountBefore?: BigNumber; discount?: BigNumber }
+type TaxChange = { kind: TaxKind; before: TaxSetting; after: TaxSetting }
+
+type Added = { ids: string[]; discountBefore?: BigNumber; discount?: BigNumber; taxes?: TaxChange[]; mismatchedTotal?: BigNumber }
+
+const TAX_NAMES: Record<TaxKind, string> = { serviceTax: 'service charge', gstTax: 'GST' }
+
+/** How the bill's taxes change to match the receipt's charges: off for a charge it doesn't add, else its rate. */
+const taxChanges = (data: BillData, charges: ReceiptCharges): TaxChange[] =>
+  (['serviceTax', 'gstTax'] as const).flatMap(kind => {
+    const before = data[kind]
+    const after = charges[kind].isZero() ? { ...before, enable: false } : { enable: true, percentage: charges[kind] }
+    return after.enable === before.enable && after.percentage.isEqualTo(before.percentage) ? [] : [{ kind, before, after }]
+  })
+
+const describeTax = ({ kind, after }: TaxChange) => (after.enable ? `${after.percentage.toFixed()}% ${TAX_NAMES[kind]}` : `no ${TAX_NAMES[kind]}`)
 
 /** Reads the receipt on this device with tesseract.js, the fallback when Claude can't be reached. */
 const readOnDevice = async (file: File, onProgress: (label: string, progress: number) => void): Promise<NewItem[]> => {
@@ -41,12 +55,11 @@ const ReceiptScanner = ({ data, methods }: { data: BillData; methods: BillMethod
     }
     setStatus({ kind: 'scanning', label: 'Reading the receipt', progress: 0 })
     let found: NewItem[]
-    let discount = new BigNumber(0)
+    let read: ClaudeReceipt | undefined
     try {
       try {
-        const read = await readReceiptWithClaude(file)
+        read = await readReceiptWithClaude(file)
         found = read.items
-        discount = read.discount
       } catch (e) {
         if (!(e instanceof ReceiptReadError && e.fallback)) throw e
         setStatus({ kind: 'scanning', label: 'Reading the receipt on this device instead', progress: 0 })
@@ -67,11 +80,15 @@ const ReceiptScanner = ({ data, methods }: { data: BillData; methods: BillMethod
     }
     const ids = items.map(item => methods.addItem(item))
     // A discount on the receipt fills in the bill's, unless one was already entered
+    const discount = read?.discount ?? new BigNumber(0)
     const takeDiscount = discount.isGreaterThan(0) && data.discount.isZero()
     if (takeDiscount) {
       methods.setDiscount(discount)
     }
-    setAdded(takeDiscount ? { ids, discountBefore: data.discount, discount } : { ids })
+    // The receipt's charges set the bill's taxes when it is the bill's first receipt; a later one may be from elsewhere
+    const taxes = read?.charges && data.items.length === 0 ? taxChanges(data, read.charges) : []
+    taxes.forEach(change => methods.setTax(change.kind, change.after))
+    setAdded({ ids, ...(takeDiscount && { discountBefore: data.discount, discount }), taxes, mismatchedTotal: read?.mismatchedTotal })
     setStatus({ kind: 'idle' })
   }
 
@@ -80,10 +97,15 @@ const ReceiptScanner = ({ data, methods }: { data: BillData; methods: BillMethod
     if (added.discountBefore) {
       methods.setDiscount(added.discountBefore)
     }
+    added.taxes?.forEach(change => methods.setTax(change.kind, change.before))
     setAdded({ ids: [] })
   }
 
-  const addedMessage = `Added ${added.ids.length} item${added.ids.length === 1 ? '' : 's'}${added.discount ? ` and a ${formatMoney(added.discount)} discount` : ''} from the receipt`
+  const addedMessage = [
+    `Added ${added.ids.length} item${added.ids.length === 1 ? '' : 's'}${added.discount ? ` and a ${formatMoney(added.discount)} discount` : ''} from the receipt`,
+    added.taxes?.length ? `, with ${added.taxes.map(describeTax).join(' and ')}` : '',
+    added.mismatchedTotal ? `. They don’t come to its total of ${formatMoney(added.mismatchedTotal)}, so check them` : '',
+  ].join('')
 
   return (
     <>
