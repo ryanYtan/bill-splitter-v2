@@ -3,6 +3,7 @@ import { Panel, Section } from '@anmitsu/ui'
 import LinkIcon from '@mui/icons-material/Link'
 import ContentCopyIcon from '@mui/icons-material/ContentCopy'
 import IosShareIcon from '@mui/icons-material/IosShare'
+import OpenInNewIcon from '@mui/icons-material/OpenInNew'
 import TelegramIcon from '@mui/icons-material/Telegram'
 import WhatsAppIcon from '@mui/icons-material/WhatsApp'
 import { useEffect, useState } from 'react'
@@ -136,6 +137,10 @@ const Share = ({ data }: { data: BillData }) => {
                 Telegram
               </Button>
             </Stack>
+            {/* The read-only bill as others will see it */}
+            <Button variant='text' startIcon={<OpenInNewIcon />} disabled={!link} href={link} target='_blank' rel='noopener noreferrer' sx={{ alignSelf: 'flex-start' }}>
+              Open link in new tab
+            </Button>
           </Stack>
         )}
       </Panel>
